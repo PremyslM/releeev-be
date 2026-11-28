@@ -130,3 +130,19 @@ def test_ingest_routes_keep_their_request_schema():
         assert not paths[path]["post"].get("parameters") or all(
             p["name"] == "authorization" for p in paths[path]["post"]["parameters"])
     assert "/auth/claim-orphans" not in paths
+
+
+async def test_context_summary_is_written_after_the_response(ingest, monkeypatch):
+    call, persisted = ingest
+    attach = AsyncMock()
+    monkeypatch.setattr(main, "_attach_context", attach)
+    background = BackgroundTasks()
+    resp = await main.analyze_note(
+        req=AnalyzeNoteRequest(text="later"), background=background, user_id="u1")
+
+    attach.assert_not_awaited()              # the response didn't wait for it
+    assert resp.context == ""
+    assert background.tasks[0].func is attach  # first in line after the response
+    await background()
+    attach.assert_awaited_once()
+    assert attach.await_args.args[0] == persisted[0].id

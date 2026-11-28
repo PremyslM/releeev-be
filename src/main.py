@@ -602,13 +602,15 @@ async def analyze_capture(
     except Exception as exc:
         logger.warning("Auto-group on upload failed (non-fatal): %s", exc)
     stages.mark("group")
+    stages.log("image", capture.id)
 
-    context = await _attach_context(
+    # Personalised summary in the context of the user's own brain — written
+    # after the response; it appears in the capture's detail.
+    background.add_task(
+        _attach_context,
         capture.id, attributes.kind or "photo", attributes.title, attributes.summary,
         attributes.raw_text, linked, user_id,
     )
-    stages.mark("context")
-    stages.log("image", capture.id)
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -624,7 +626,6 @@ async def analyze_capture(
         linked_to=linked,
         processing_ms=elapsed_ms,
         subject_name=subject_name,
-        context=context,
     )
 
 
@@ -939,13 +940,15 @@ async def analyze_url(
     except Exception as exc:
         logger.warning("Auto-group on upload failed (non-fatal): %s", exc)
     stages.mark("group")
+    stages.log("url", capture.id)
 
-    context = await _attach_context(
+    # Personalised summary in the context of the user's own brain — written
+    # after the response; it appears in the capture's detail.
+    background.add_task(
+        _attach_context,
         capture.id, "link", attributes.title, attributes.summary,
         attributes.summary, linked, user_id,
     )
-    stages.mark("context")
-    stages.log("url", capture.id)
 
     # Rewrite the documents this capture just made out of date, after the
     # response — so opening the topic later is instant, not a 10s model wait.
@@ -959,7 +962,6 @@ async def analyze_url(
         linked_to=linked,
         processing_ms=int((time.perf_counter() - t0) * 1000),
         subject_name=subject_name,
-        context=context,
     )
 
 
@@ -994,11 +996,13 @@ def _contextual_summary_blocking(kind: str, title: str, summary: str, content: s
 
 
 async def _attach_context(capture_id: str, kind: str, title: str, summary: str,
-                          content: str, linked: list, user_id: str) -> str:
+                          content: str, linked: list, user_id: str) -> None:
     """Generate + store the personalised contextual summary for a capture that
-    linked to related notes. Non-fatal; returns '' when there's nothing to add."""
+    linked to related notes. Runs AFTER the upload response (it was half of the
+    wait); the detail view reads it from the database. Non-fatal."""
     if not linked:
-        return ""
+        return
+    t0 = time.perf_counter()
     try:
         loop = asyncio.get_running_loop()
         pairs = [(l.title, l.summary) for l in linked[:5]]
@@ -1007,10 +1011,10 @@ async def _attach_context(capture_id: str, kind: str, title: str, summary: str,
         if ctx:
             async with get_session() as s:
                 await s.run(Q.SET_CAPTURE_CONTEXT, id=capture_id, context=ctx)
-        return ctx
+            logger.info("context %s stored after %.0fms",
+                        capture_id[:8], (time.perf_counter() - t0) * 1000)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Context summary failed (non-fatal): %s", exc)
-        return ""
 
 
 @app.post("/analyze-note", response_model=AnalyzeCaptureResponse,
@@ -1077,14 +1081,15 @@ async def analyze_note(
     except Exception as exc:
         logger.warning("Auto-group on upload failed (non-fatal): %s", exc)
     stages.mark("group")
+    stages.log("note", capture.id)
 
-    # Personalised summary in the context of the user's own brain.
-    context = await _attach_context(
+    # Personalised summary in the context of the user's own brain — written
+    # after the response; it appears in the capture's detail.
+    background.add_task(
+        _attach_context,
         capture.id, attributes.kind, attributes.title, attributes.summary,
         attributes.raw_text, linked, user_id,
     )
-    stages.mark("context")
-    stages.log("note", capture.id)
 
     # Rewrite the documents this capture just made out of date, after the
     # response — so opening the topic later is instant, not a 10s model wait.
@@ -1094,7 +1099,7 @@ async def analyze_note(
     return AnalyzeCaptureResponse(
         capture_id=capture.id, attributes=attributes, embedding_dim=len(embedding),
         linked_to=linked, processing_ms=int((time.perf_counter() - t0) * 1000),
-        subject_name=subject_name, context=context,
+        subject_name=subject_name,
     )
 
 
