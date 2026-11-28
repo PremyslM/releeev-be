@@ -179,15 +179,17 @@ MATCH (c:Capture {id: $capture_id})
 MERGE (c)-[:MENTIONS]->(pl)
 """
 
-CREATE_LINK = """
-MATCH (a:Capture {id: $source_id}), (b:Capture {id: $target_id})
+CREATE_LINKS = """
+MATCH (a:Capture {id: $source_id})
+UNWIND $links AS link
+MATCH (b:Capture {id: link.target_id})
 // A link the user removed by hand stays removed — the engine never redraws it.
 WHERE NOT (a)-[:UNLINKED]-(b)
-MERGE (a)-[r:LINKED_TO {type: $link_type}]->(b)
-SET   r.strength = $strength,
-      r.reasons = $reasons,
-      r.rel_kind = $rel_kind,
-      r.rel_why = $rel_why,
+MERGE (a)-[r:LINKED_TO {type: link.link_type}]->(b)
+SET   r.strength = link.strength,
+      r.reasons = link.reasons,
+      r.rel_kind = link.rel_kind,
+      r.rel_why = link.rel_why,
       r.updated_at = datetime()
 """
 
@@ -333,18 +335,18 @@ MATCH (c:Capture {id: $id})
 SET c.needs_embedding = $flag
 """
 
-# ── Delete all LINKED_TO relationships (before full relink) ──────────────────
-DELETE_ALL_LINKS = """
-MATCH (a:Capture)-[r:LINKED_TO]->(b:Capture)
-WHERE a.user_id = $uid AND NOT coalesce(r.manual, false)
+# ── Drop one capture's automatic outgoing links (replaced during relink) ─────
+DELETE_OUTGOING_AUTO_LINKS = """
+MATCH (a:Capture {id: $source_id})-[r:LINKED_TO]->()
+WHERE NOT coalesce(r.manual, false)
 DELETE r
 """
 
-# ── Get all captures with their embeddings (for relink) ──────────────────────
+# ── Get all captures for relink, in a stable order (it resumes by offset) ────
 GET_ALL_CAPTURES_FOR_RELINK = """
 MATCH (c:Capture) WHERE c.user_id = $uid
-RETURN c.id AS id, c.embedding AS embedding
-ORDER BY c.created_at ASC
+RETURN c.id AS id, c.title AS title, c.summary AS summary, c.embedding AS embedding
+ORDER BY c.created_at ASC, c.id ASC
 """
 
 # ── Get all captures with title + text + embedding (dedup / grouping) ────────

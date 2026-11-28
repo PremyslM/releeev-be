@@ -30,7 +30,7 @@ from uuid import uuid4
 from src import queries as Q
 from src.auth import create_token, get_current_user, hash_password, verify_password
 from src.config import settings
-from src.link_engine import DOMAIN_TOPICS, findSimilarCaptures, persistLinks
+from src.link_engine import DOMAIN_TOPICS, findSimilarCaptures, persistLinks, replaceLinks
 from src.models import (
     AnalyzeCaptureRequest,
     AnalyzeCaptureResponse,
@@ -2376,7 +2376,7 @@ async def retopic_all(
         # Embeddings are built from title+summary+topics, so refresh them, then
         # rebuild links from the new shelves — search/themes/graph stay coherent.
         result["reembed"] = await reembed_all(force=True, user_id=user_id)
-        result["relink"] = await relink_all(user_id=user_id)
+        result["relink"] = await relink_all(offset=0, user_id=user_id)
 
         # Warm the living documents for every now-qualifying topic, so the first
         # open after the migration is instant instead of a ~10s compile. The old
@@ -2793,64 +2793,82 @@ async def _auto_group_on_upload(
 
 # ── Relink all captures (recompute LINKED_TO with current engine settings) ───
 
-@app.post("/relink", summary="Delete all links and recompute them from scratch")
-async def relink_all(user_id: str = Depends(get_current_user)):
+# Stop starting new captures after this long, leaving headroom under the 60 s
+# serverless limit (vercel.json maxDuration) for the one in flight.
+_RELINK_BUDGET_S = 40.0
+
+
+@app.post("/relink", summary="Recompute automatic links, resumable in time-boxed steps")
+async def relink_all(
+    offset: int = Query(default=0, ge=0, description="Resume from next_offset"),
+    user_id: str = Depends(get_current_user),
+):
     """
-    Deletes every LINKED_TO relationship and recomputes links
-    using the current engine settings (thresholds, priority rules, etc.).
+    Recomputes automatic LINKED_TO relationships with the current engine settings
+    (thresholds, priority rules, etc.). Manual links are kept.
+
+    Each capture's links are replaced in one transaction, so stopping at any point
+    leaves a consistent graph; a capture whose recomputation fails keeps its old
+    links. When the time budget runs out the response has status "partial" and a
+    `next_offset` — call again with ?offset=<next_offset> until it is "done".
 
     Use this after:
     - Changing link strength thresholds
     - Uploading new captures (to backfill links to old captures)
     - Any change to link_engine.py logic
     """
-    # Step 1: Delete all existing links
-    async with get_session() as session:
-        await session.run(Q.DELETE_ALL_LINKS, uid=user_id)
-    logger.info("Deleted all existing LINKED_TO relationships")
-
-    # Step 2: Load all captures with their embeddings
+    deadline = time.monotonic() + _RELINK_BUDGET_S
     async with get_session() as session:
         result = await session.run(Q.GET_ALL_CAPTURES_FOR_RELINK, uid=user_id)
         records = [r async for r in result]
 
-    total_captures = len(records)
+    total = len(records)
+    position = offset
     total_links = 0
     failed = 0
 
-    # Step 3: For each capture, find similar and persist links
-    for rec in records:
+    while position < total:
+        if position > offset and time.monotonic() >= deadline:
+            break  # always handle at least one, so every call makes progress
+        rec = records[position]
+        position += 1
         cap_id = rec["id"]
         embedding = list(rec["embedding"] or [])
 
-        # Skip captures without a valid embedding
+        # Without a valid embedding there is nothing better to offer — leave as is
         if not embedding or not any(v != 0.0 for v in embedding[:10]):
             logger.warning("Skipping capture %s — no valid embedding", cap_id[:8])
             continue
 
         try:
+            # Title and summary are what the model judges each candidate against.
+            # Topics and people come from Neo4j directly.
             linked = await findSimilarCaptures(
                 cap_id,
-                ExtractedAttributes(),  # topics/people come from Neo4j directly
+                ExtractedAttributes(title=rec["title"] or "", summary=rec["summary"] or ""),
                 embedding,
+                strict=True,
             )
-            if linked:
-                await persistLinks(cap_id, linked)
-                total_links += len(linked)
-                logger.info("Relinked %s → %d links", cap_id[:8], len(linked))
+            await replaceLinks(cap_id, linked)
+            total_links += len(linked)
+            logger.info("Relinked %s → %d links", cap_id[:8], len(linked))
         except Exception as exc:
-            logger.error("Relink failed for %s: %s", cap_id[:8], exc)
+            logger.error("Relink failed for %s (old links kept): %s", cap_id[:8], exc)
             failed += 1
 
+    next_offset = position if position < total else None
+    processed = max(0, position - offset)
     return {
-        "status": "done",
-        "captures_processed": total_captures,
+        "status": "done" if next_offset is None else "partial",
+        "captures_processed": processed,
+        "captures_total": total,
+        "next_offset": next_offset,
         "links_created": total_links,
         "failed": failed,
         "message": (
-            f"Zpracováno {total_captures} záznamů, "
-            f"vytvořeno {total_links} vazeb, "
-            f"chyby: {failed}"
+            f"Zpracováno {processed} z {total} záznamů, "
+            f"vytvořeno {total_links} vazeb, chyby: {failed}"
+            + ("" if next_offset is None else f". Pokračuj s offset={next_offset}.")
         ),
     }
 
