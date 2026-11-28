@@ -46,6 +46,7 @@ services:
       # `neo4j`. Override the Aura database name that .env carries for prod.
       NEO4J_DATABASE: ${NEO4J_LOCAL_DATABASE:-neo4j}
       APP_ENV: development       # local Docker = the development environment
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}   # local DB only
       APP_HOST: "0.0.0.0"
       APP_PORT: "8000"
     ports:

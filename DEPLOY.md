@@ -40,6 +40,7 @@ the canonical list — copy it to `.env` for local dev.
 | `NEO4J_DATABASE`     | `neo4j`                     | Aura database (e.g. the instance id)      |
 | `JWT_SECRET`         | anything                    | **strong random, ≥16 chars**              |
 | `JWT_TTL_DAYS`       | `30`                        | `30`                                      |
+| `ALLOW_REGISTRATION` | `true` if you need sign-up  | unset (closed)                            |
 | `APP_ENV`            | `development`               | `production`                              |
 | `RUN_SCHEMA_SETUP`   | `true`                      | `false` (schema created once, see §5)     |
 
@@ -51,6 +52,10 @@ the canonical list — copy it to `.env` for local dev.
 > the app reads `NEO4J_USER`. Some Aura Free instances use the **instance id** as
 > both username and database name — not `neo4j`. Copy them into `NEO4J_USER` /
 > `NEO4J_DATABASE` explicitly. See `memory` note *local-neo4j-config-drift*.
+
+> **Sign-up is closed by default** (`/auth/register` returns 403). With a new or
+> empty database, set `ALLOW_REGISTRATION=true`, redeploy, create the account,
+> then remove it and redeploy again.
 
 Generate a strong secret:
 ```bash

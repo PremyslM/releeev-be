@@ -152,13 +152,6 @@ SET c.title     = $title,
 RETURN c
 """
 
-# Assign all still-unowned captures to a user (one-off migration).
-CLAIM_ORPHAN_CAPTURES = """
-MATCH (c:Capture) WHERE c.user_id IS NULL
-SET c.user_id = $user_id
-RETURN count(c) AS n
-"""
-
 UPSERT_TOPIC = """
 MERGE (t:Topic {name: $name})
 ON CREATE SET t.capture_count = 1

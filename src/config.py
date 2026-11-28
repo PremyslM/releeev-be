@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     # Auth — set a strong JWT_SECRET in .env for production.
     jwt_secret: str = "dev-secret-change-me"
     jwt_ttl_days: int = 30
+    # Sign-up is closed by default: every account can spend the server's
+    # Claude/Voyage credits. Turn on only while creating an account.
+    allow_registration: bool = False
 
     # Bug reporting → GitHub Issues. Server-side token (never shipped in the app).
     # GITHUB_TOKEN needs `repo` scope; GITHUB_REPO is "owner/name".
@@ -104,6 +107,9 @@ class Settings(BaseSettings):
                 warnings.append("ANTHROPIC_API_KEY is empty — capture analysis will fail.")
             if self.neo4j_password in ("", "neo4j", "changeme", "12345678"):
                 warnings.append("NEO4J_PASSWORD looks like a placeholder/default.")
+            if self.allow_registration:
+                warnings.append("ALLOW_REGISTRATION is on — anyone can create an account and "
+                                "spend your API credits.")
             if not self.cron_secret:
                 warnings.append("CRON_SECRET is empty — the keepalive cron is refused, so an "
                                 "idle Aura Free instance can be paused and later deleted.")
