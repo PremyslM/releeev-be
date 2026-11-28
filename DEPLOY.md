@@ -57,6 +57,10 @@ the canonical list — copy it to `.env` for local dev.
 > empty database, set `ALLOW_REGISTRATION=true`, redeploy, create the account,
 > then remove it and redeploy again.
 
+> **Python version** is pinned in `.python-version` (used by CI and the Vercel
+> build). Without it the build picked 3.14, where the pinned packages can't be
+> installed. Raise it together with `requirements.txt`.
+
 Generate a strong secret:
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(48))"
