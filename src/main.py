@@ -30,7 +30,7 @@ from uuid import uuid4
 from src import queries as Q
 from src.auth import create_token, get_current_user, hash_password, verify_password
 from src.config import settings
-from src.link_engine import DOMAIN_TOPICS, findSimilarCaptures, persistLinks
+from src.link_engine import DOMAIN_TOPICS, findSimilarCaptures, persistLinks, replaceLinks
 from src.models import (
     AnalyzeCaptureRequest,
     AnalyzeCaptureResponse,
@@ -194,9 +194,14 @@ async def generic_error_handler(request, exc: Exception):
 # ── Helper: persist a full capture to Neo4j ───────────────────────────────────
 
 async def _persist_capture(capture: CaptureNode, user_id: str) -> None:
+    """Store a capture with its topics, people and places — one statement, so one
+    round trip, and never half a capture."""
     attrs = capture.attributes
+    # If the embedding came back empty (Voyage rate limit), flag the capture so
+    # the background drain re-embeds and relinks it — no permanently unlinkable,
+    # unsearchable record.
+    zero = not any(v != 0.0 for v in (capture.embedding or [])[:16])
     async with get_session() as session:
-        # Upsert Capture node (owned by user_id)
         await session.run(
             Q.UPSERT_CAPTURE,
             id=capture.id,
@@ -213,22 +218,32 @@ async def _persist_capture(capture: CaptureNode, user_id: str) -> None:
             author=attrs.author,
             created_at=capture.created_at.isoformat(),
             embedding=capture.embedding,
+            needs_embedding=zero,
+            topics=attrs.topics,
+            people=attrs.people,
+            places=attrs.places,
         )
-        # Topics
-        for topic in attrs.topics:
-            await session.run(Q.UPSERT_TOPIC, name=topic, capture_id=capture.id)
-        # People
-        for person in attrs.people:
-            await session.run(Q.UPSERT_PERSON, name=person, capture_id=capture.id)
-        # Places
-        for place in attrs.places:
-            await session.run(Q.UPSERT_PLACE, name=place, capture_id=capture.id)
 
-        # If the embedding came back empty (Voyage rate limit), flag the capture
-        # so the background drain re-embeds and relinks it — no permanently
-        # unlinkable, unsearchable record.
-        zero = not any(v != 0.0 for v in (capture.embedding or [])[:16])
-        await session.run(Q.SET_NEEDS_EMBEDDING, id=capture.id, flag=zero)
+
+# ── Ingest timing ─────────────────────────────────────────────────────────────
+
+class _Stages:
+    """Wall time per ingest stage, logged as one line so slow uploads can be
+    explained from the server log."""
+
+    def __init__(self) -> None:
+        self.start = self.last = time.perf_counter()
+        self.parts: list[str] = []
+
+    def mark(self, name: str) -> None:
+        now = time.perf_counter()
+        self.parts.append(f"{name}={(now - self.last) * 1000:.0f}")
+        self.last = now
+
+    def log(self, kind: str, capture_id: str) -> None:
+        total = (time.perf_counter() - self.start) * 1000
+        logger.info("ingest %s %s total=%.0fms %s",
+                    kind, capture_id[:8], total, " ".join(self.parts))
 
 
 # ── Ingest: one request at a time per identical content ───────────────────────
@@ -468,6 +483,7 @@ async def analyze_capture(
     6. Return capture_id, attributes and linked captures.
     """
     t0 = time.perf_counter()
+    stages = _Stages()
 
     if not req.image_base64 and not (req.ocr_text or "").strip():
         raise HTTPException(status_code=422, detail="Chybí obrázek i přečtený text.")
@@ -498,6 +514,7 @@ async def analyze_capture(
                 linked_to=[],
                 processing_ms=int((time.perf_counter() - t0) * 1000),
             )
+    stages.mark("dedup")
 
     # ── Extract ───────────────────────────────────────────────────────────────
     try:
@@ -515,10 +532,12 @@ async def analyze_capture(
         raise HTTPException(status_code=429, detail="Claude API rate limit exceeded") from exc
     except anthropic.APIError as exc:
         raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
+    stages.mark("extract")
 
     # ── Embed ─────────────────────────────────────────────────────────────────
     embed_text = f"{attributes.title} {attributes.summary} {' '.join(attributes.topics)}"
     embedding = await asyncio.to_thread(getEmbedding, embed_text)
+    stages.mark("embed")
 
     # ── Build Capture node ────────────────────────────────────────────────────
     capture = CaptureNode(
@@ -560,6 +579,7 @@ async def analyze_capture(
                     )
         except Exception as exc:
             logger.warning("Location persist failed (non-fatal): %s", exc)
+    stages.mark("persist")
 
     # ── Find similar captures ─────────────────────────────────────────────────
     try:
@@ -570,6 +590,7 @@ async def analyze_capture(
     except Exception as exc:
         logger.warning("Link engine error (non-fatal): %s", exc)
         linked = []
+    stages.mark("link")
 
     # ── Auto-maintenance: record source + group into a Subject branch ─────────
     subject_name = None
@@ -580,8 +601,13 @@ async def analyze_capture(
         )
     except Exception as exc:
         logger.warning("Auto-group on upload failed (non-fatal): %s", exc)
+    stages.mark("group")
+    stages.log("image", capture.id)
 
-    context = await _attach_context(
+    # Personalised summary in the context of the user's own brain — written
+    # after the response; it appears in the capture's detail.
+    background.add_task(
+        _attach_context,
         capture.id, attributes.kind or "photo", attributes.title, attributes.summary,
         attributes.raw_text, linked, user_id,
     )
@@ -600,7 +626,6 @@ async def analyze_capture(
         linked_to=linked,
         processing_ms=elapsed_ms,
         subject_name=subject_name,
-        context=context,
     )
 
 
@@ -825,6 +850,7 @@ async def analyze_url(
     URL is stored for one-tap reopening.
     """
     t0 = time.perf_counter()
+    stages = _Stages()
     url = _canonical_url(req.url)
     m = _re.search(r"https?://(?:www\.)?([^/]+)", url)
     domain = (m.group(1) if m else "").lower()
@@ -845,6 +871,7 @@ async def analyze_url(
                 embedding_dim=len(node.get("embedding") or []),
                 processing_ms=int((time.perf_counter() - t0) * 1000),
             )
+    stages.mark("dedup")
 
     # ── Fetch the page — with graceful fallback to the URL slug ───────────────
     signals: dict = {}
@@ -870,6 +897,7 @@ async def analyze_url(
     og_image = _abs_url(signals.pop("og:image", "") or "", url)
     site_name = signals.get("og:site_name") or domain
     page_desc = signals.get("og:description") or signals.get("description") or ""
+    stages.mark("fetch")
 
     # ── Extract attributes via Claude (text), then run the standard pipeline ──
     try:
@@ -878,9 +906,11 @@ async def analyze_url(
         )
     except anthropic.APIError as exc:
         raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
+    stages.mark("extract")
 
     embed_text = f"{attributes.title} {attributes.summary} {' '.join(attributes.topics)}"
     embedding = await asyncio.to_thread(getEmbedding, embed_text)
+    stages.mark("embed")
 
     capture = CaptureNode(image_hash=url_hash, attributes=attributes, embedding=embedding)
     try:
@@ -891,6 +921,7 @@ async def analyze_url(
                               site_name=site_name, page_description=page_desc[:400])
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Database error: {exc}") from exc
+    stages.mark("persist")
 
     try:
         linked = await findSimilarCaptures(capture.id, attributes, embedding)
@@ -898,6 +929,7 @@ async def analyze_url(
     except Exception as exc:
         logger.warning("Link engine error (non-fatal): %s", exc)
         linked = []
+    stages.mark("link")
 
     subject_name = None
     try:
@@ -907,8 +939,13 @@ async def analyze_url(
         )
     except Exception as exc:
         logger.warning("Auto-group on upload failed (non-fatal): %s", exc)
+    stages.mark("group")
+    stages.log("url", capture.id)
 
-    context = await _attach_context(
+    # Personalised summary in the context of the user's own brain — written
+    # after the response; it appears in the capture's detail.
+    background.add_task(
+        _attach_context,
         capture.id, "link", attributes.title, attributes.summary,
         attributes.summary, linked, user_id,
     )
@@ -925,7 +962,6 @@ async def analyze_url(
         linked_to=linked,
         processing_ms=int((time.perf_counter() - t0) * 1000),
         subject_name=subject_name,
-        context=context,
     )
 
 
@@ -960,11 +996,13 @@ def _contextual_summary_blocking(kind: str, title: str, summary: str, content: s
 
 
 async def _attach_context(capture_id: str, kind: str, title: str, summary: str,
-                          content: str, linked: list, user_id: str) -> str:
+                          content: str, linked: list, user_id: str) -> None:
     """Generate + store the personalised contextual summary for a capture that
-    linked to related notes. Non-fatal; returns '' when there's nothing to add."""
+    linked to related notes. Runs AFTER the upload response (it was half of the
+    wait); the detail view reads it from the database. Non-fatal."""
     if not linked:
-        return ""
+        return
+    t0 = time.perf_counter()
     try:
         loop = asyncio.get_running_loop()
         pairs = [(l.title, l.summary) for l in linked[:5]]
@@ -973,10 +1011,10 @@ async def _attach_context(capture_id: str, kind: str, title: str, summary: str,
         if ctx:
             async with get_session() as s:
                 await s.run(Q.SET_CAPTURE_CONTEXT, id=capture_id, context=ctx)
-        return ctx
+            logger.info("context %s stored after %.0fms",
+                        capture_id[:8], (time.perf_counter() - t0) * 1000)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Context summary failed (non-fatal): %s", exc)
-        return ""
 
 
 @app.post("/analyze-note", response_model=AnalyzeCaptureResponse,
@@ -990,6 +1028,7 @@ async def analyze_note(
     """Third capture type (besides images and URLs): the user's own note. Runs the
     same pipeline — faithful extraction, embedding, linking, auto-grouping."""
     t0 = time.perf_counter()
+    stages = _Stages()
     note = req.text.strip()
     if not note:
         raise HTTPException(status_code=400, detail="Prázdná poznámka.")
@@ -1006,20 +1045,24 @@ async def analyze_note(
                 embedding_dim=len(node.get("embedding") or []),
                 processing_ms=int((time.perf_counter() - t0) * 1000),
             )
+    stages.mark("dedup")
 
     try:
         attributes = await asyncio.to_thread(extractAttributesFromNote, note, lang=req.lang)
     except anthropic.APIError as exc:
         raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
+    stages.mark("extract")
 
     embed_text = f"{attributes.title} {attributes.summary} {' '.join(attributes.topics)}"
     embedding = await asyncio.to_thread(getEmbedding, embed_text)
+    stages.mark("embed")
 
     capture = CaptureNode(image_hash=note_hash, attributes=attributes, embedding=embedding)
     try:
         await _persist_capture(capture, user_id)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Database error: {exc}") from exc
+    stages.mark("persist")
 
     try:
         linked = await findSimilarCaptures(capture.id, attributes, embedding)
@@ -1027,6 +1070,7 @@ async def analyze_note(
     except Exception as exc:
         logger.warning("Link engine error (non-fatal): %s", exc)
         linked = []
+    stages.mark("link")
 
     subject_name = None
     try:
@@ -1036,9 +1080,13 @@ async def analyze_note(
         )
     except Exception as exc:
         logger.warning("Auto-group on upload failed (non-fatal): %s", exc)
+    stages.mark("group")
+    stages.log("note", capture.id)
 
-    # Personalised summary in the context of the user's own brain.
-    context = await _attach_context(
+    # Personalised summary in the context of the user's own brain — written
+    # after the response; it appears in the capture's detail.
+    background.add_task(
+        _attach_context,
         capture.id, attributes.kind, attributes.title, attributes.summary,
         attributes.raw_text, linked, user_id,
     )
@@ -1051,7 +1099,7 @@ async def analyze_note(
     return AnalyzeCaptureResponse(
         capture_id=capture.id, attributes=attributes, embedding_dim=len(embedding),
         linked_to=linked, processing_ms=int((time.perf_counter() - t0) * 1000),
-        subject_name=subject_name, context=context,
+        subject_name=subject_name,
     )
 
 
@@ -2376,7 +2424,7 @@ async def retopic_all(
         # Embeddings are built from title+summary+topics, so refresh them, then
         # rebuild links from the new shelves — search/themes/graph stay coherent.
         result["reembed"] = await reembed_all(force=True, user_id=user_id)
-        result["relink"] = await relink_all(user_id=user_id)
+        result["relink"] = await relink_all(offset=0, user_id=user_id)
 
         # Warm the living documents for every now-qualifying topic, so the first
         # open after the migration is instant instead of a ~10s compile. The old
@@ -2793,64 +2841,82 @@ async def _auto_group_on_upload(
 
 # ── Relink all captures (recompute LINKED_TO with current engine settings) ───
 
-@app.post("/relink", summary="Delete all links and recompute them from scratch")
-async def relink_all(user_id: str = Depends(get_current_user)):
+# Stop starting new captures after this long, leaving headroom under the 60 s
+# serverless limit (vercel.json maxDuration) for the one in flight.
+_RELINK_BUDGET_S = 40.0
+
+
+@app.post("/relink", summary="Recompute automatic links, resumable in time-boxed steps")
+async def relink_all(
+    offset: int = Query(default=0, ge=0, description="Resume from next_offset"),
+    user_id: str = Depends(get_current_user),
+):
     """
-    Deletes every LINKED_TO relationship and recomputes links
-    using the current engine settings (thresholds, priority rules, etc.).
+    Recomputes automatic LINKED_TO relationships with the current engine settings
+    (thresholds, priority rules, etc.). Manual links are kept.
+
+    Each capture's links are replaced in one transaction, so stopping at any point
+    leaves a consistent graph; a capture whose recomputation fails keeps its old
+    links. When the time budget runs out the response has status "partial" and a
+    `next_offset` — call again with ?offset=<next_offset> until it is "done".
 
     Use this after:
     - Changing link strength thresholds
     - Uploading new captures (to backfill links to old captures)
     - Any change to link_engine.py logic
     """
-    # Step 1: Delete all existing links
-    async with get_session() as session:
-        await session.run(Q.DELETE_ALL_LINKS, uid=user_id)
-    logger.info("Deleted all existing LINKED_TO relationships")
-
-    # Step 2: Load all captures with their embeddings
+    deadline = time.monotonic() + _RELINK_BUDGET_S
     async with get_session() as session:
         result = await session.run(Q.GET_ALL_CAPTURES_FOR_RELINK, uid=user_id)
         records = [r async for r in result]
 
-    total_captures = len(records)
+    total = len(records)
+    position = offset
     total_links = 0
     failed = 0
 
-    # Step 3: For each capture, find similar and persist links
-    for rec in records:
+    while position < total:
+        if position > offset and time.monotonic() >= deadline:
+            break  # always handle at least one, so every call makes progress
+        rec = records[position]
+        position += 1
         cap_id = rec["id"]
         embedding = list(rec["embedding"] or [])
 
-        # Skip captures without a valid embedding
+        # Without a valid embedding there is nothing better to offer — leave as is
         if not embedding or not any(v != 0.0 for v in embedding[:10]):
             logger.warning("Skipping capture %s — no valid embedding", cap_id[:8])
             continue
 
         try:
+            # Title and summary are what the model judges each candidate against.
+            # Topics and people come from Neo4j directly.
             linked = await findSimilarCaptures(
                 cap_id,
-                ExtractedAttributes(),  # topics/people come from Neo4j directly
+                ExtractedAttributes(title=rec["title"] or "", summary=rec["summary"] or ""),
                 embedding,
+                strict=True,
             )
-            if linked:
-                await persistLinks(cap_id, linked)
-                total_links += len(linked)
-                logger.info("Relinked %s → %d links", cap_id[:8], len(linked))
+            await replaceLinks(cap_id, linked)
+            total_links += len(linked)
+            logger.info("Relinked %s → %d links", cap_id[:8], len(linked))
         except Exception as exc:
-            logger.error("Relink failed for %s: %s", cap_id[:8], exc)
+            logger.error("Relink failed for %s (old links kept): %s", cap_id[:8], exc)
             failed += 1
 
+    next_offset = position if position < total else None
+    processed = max(0, position - offset)
     return {
-        "status": "done",
-        "captures_processed": total_captures,
+        "status": "done" if next_offset is None else "partial",
+        "captures_processed": processed,
+        "captures_total": total,
+        "next_offset": next_offset,
         "links_created": total_links,
         "failed": failed,
         "message": (
-            f"Zpracováno {total_captures} záznamů, "
-            f"vytvořeno {total_links} vazeb, "
-            f"chyby: {failed}"
+            f"Zpracováno {processed} z {total} záznamů, "
+            f"vytvořeno {total_links} vazeb, chyby: {failed}"
+            + ("" if next_offset is None else f". Pokračuj s offset={next_offset}.")
         ),
     }
 

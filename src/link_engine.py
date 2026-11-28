@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from dataclasses import dataclass, field
 
 from src import queries as Q
@@ -251,6 +252,7 @@ async def findSimilarCaptures(
     embedding: list[float],
     *,
     limit: int = 10,
+    strict: bool = False,
 ) -> list[LinkedCapture]:
     """
     Gather evidence from every available signal, combine it per candidate into a
@@ -260,6 +262,10 @@ async def findSimilarCaptures(
     old priority-based merge) — they add up. A pair sharing only a category is a
     weak link; the same pair sharing a category AND captured together becomes a
     strong one.
+
+    By default a failing signal or model call is skipped, so an upload always
+    gets some links. With `strict` it raises instead — for callers that REPLACE
+    existing links and must not swap good ones for a partial result.
     """
     threshold = settings.cosine_similarity_threshold
     evidence: dict[str, _Evidence] = {}
@@ -291,6 +297,8 @@ async def findSimilarCaptures(
                 e.embedding_sim = float(row["similarity"])
         except Exception as exc:  # noqa: BLE001
             logger.warning("Embedding similarity query failed: %s", exc)
+            if strict:
+                raise
 
         # ── Signal B: shared topics (specific) + shared domain (category) ───────
         # TOPIC_OVERLAP returns every pair sharing ≥1 topic, including pairs whose
@@ -313,6 +321,8 @@ async def findSimilarCaptures(
                     e.shared_domain = domain
         except Exception as exc:
             logger.warning("Topic overlap query failed: %s", exc)
+            if strict:
+                raise
 
         # ── Signal C: shared specific entities (person / place / brand) ─────────
         try:
@@ -329,6 +339,8 @@ async def findSimilarCaptures(
                 e.shared_entities = ents
         except Exception as exc:
             logger.warning("Entity match query failed: %s", exc)
+            if strict:
+                raise
 
         # ── Signal D: same venue (co-located memories) ──────────────────────────
         # Captures made at the same place — "that afternoon at café 14g". Feeds
@@ -344,6 +356,8 @@ async def findSimilarCaptures(
                 e.same_place = True
         except Exception as exc:
             logger.warning("Location match query failed: %s", exc)
+            if strict:
+                raise
 
         # ── Signals E/F: session / source (future) ──────────────────────────────
         # When timestamps (bursts) and shared-URL metadata are captured, populate
@@ -379,7 +393,7 @@ async def findSimilarCaptures(
 
     # Turn mechanical links into semantic ones (relationship kind + human "why"),
     # re-ranked by meaning and pruned of coincidental overlaps.
-    links = await _enrich_links(attributes.title, attributes.summary, links)
+    links = await _enrich_links(attributes.title, attributes.summary, links, strict=strict)
     return links[: settings.max_links_per_capture]
 
 
@@ -454,17 +468,23 @@ Rules:
 
 
 async def _enrich_links(
-    new_title: str, new_summary: str, links: list[LinkedCapture]
+    new_title: str, new_summary: str, links: list[LinkedCapture], *, strict: bool = False
 ) -> list[LinkedCapture]:
     """Turn mechanical links into semantic ones: relationship kind + human 'why',
     re-ranked by how meaningful each is. Drops links the model judges coincidental.
-    On any failure, returns the input unchanged so linking never breaks."""
+    On failure returns the input unchanged so linking never breaks, unless
+    `strict` asks for an error."""
     if not links:
         return links
     loop = asyncio.get_running_loop()
+    t0 = time.perf_counter()
     enriched = await loop.run_in_executor(
         None, _enrich_blocking, new_title, new_summary, links)
+    logger.info("link enrichment of %d candidates took %.0fms",
+                len(links), (time.perf_counter() - t0) * 1000)
     if enriched is None:
+        if strict:
+            raise RuntimeError("link enrichment unavailable")
         return links  # model unavailable → keep mechanical links
 
     kept: list[LinkedCapture] = []
@@ -486,23 +506,42 @@ async def _enrich_links(
 
 # ── Persist links ─────────────────────────────────────────────────────────────
 
+def _link_rows(links: list[LinkedCapture]) -> list[dict]:
+    return [
+        {
+            "target_id": link.capture_id,
+            "link_type": link.link_type.value,
+            "strength": link.strength,
+            "reasons": link.reasons,
+            "rel_kind": link.rel_kind,
+            "rel_why": link.rel_why,
+        }
+        for link in links
+    ]
+
+
 async def persistLinks(
     source_id: str,
     links: list[LinkedCapture],
 ) -> None:
-    """Write LINKED_TO relationships back to Neo4j."""
+    """Write LINKED_TO relationships back to Neo4j (one round trip)."""
     if not links:
         return
     async with get_session() as session:
-        for link in links:
-            await session.run(
-                Q.CREATE_LINK,
-                source_id=source_id,
-                target_id=link.capture_id,
-                link_type=link.link_type.value,
-                strength=link.strength,
-                reasons=link.reasons,
-                rel_kind=link.rel_kind,
-                rel_why=link.rel_why,
-            )
+        await session.run(Q.CREATE_LINKS, source_id=source_id, links=_link_rows(links))
     logger.info("Persisted %d links from %s", len(links), source_id)
+
+
+async def replaceLinks(source_id: str, links: list[LinkedCapture]) -> None:
+    """Swap a capture's automatic outgoing links for `links` in ONE transaction,
+    so an interrupted request leaves either the old set or the new one. Manual
+    links are kept."""
+    rows = _link_rows(links)
+
+    async def _swap(tx):
+        await (await tx.run(Q.DELETE_OUTGOING_AUTO_LINKS, source_id=source_id)).consume()
+        if rows:
+            await (await tx.run(Q.CREATE_LINKS, source_id=source_id, links=rows)).consume()
+
+    async with get_session() as session:
+        await session.execute_write(_swap)

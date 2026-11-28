@@ -186,7 +186,7 @@ class AnalyzeCaptureResponse(BaseModel):
     linked_to: list[LinkedCapture] = Field(default_factory=list)
     processing_ms: int = 0
     subject_name: str | None = None  # set if auto-grouped into a Subject branch
-    context: str = ""                # personalised insight: how it fits your brain
+    context: str = ""                # always empty on upload — read it from the detail
 
 
 class SubjectSibling(BaseModel):

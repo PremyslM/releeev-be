@@ -347,15 +347,34 @@ dávkovým Voyage requestem** (obejde free-tier limit 3 req/min).
 
 ### `POST /relink`
 
-Smaže všechny vazby (`LINKED_TO`) a přepočítá je od nuly podle aktuálního
-nastavení engine (prahy, váhy, akumulace důkazů). Spusť po nahrání nových
+Přepočítá automatické vazby (`LINKED_TO`) podle aktuálního nastavení engine
+(prahy, váhy, akumulace důkazů). Ruční vazby zůstávají. Spusť po nahrání nových
 záchytů nebo po změně logiky linkování.
+
+Vazby každého záchytu se vymění v jedné transakci, takže přerušení nenechá graf
+rozbitý. Když přepočet záchytu selže (databáze, model), zůstanou mu staré vazby.
+
+Jedno volání pracuje zhruba 40 s. Pokud nestihne vše, vrátí `status: "partial"`
+a `next_offset` — zavolej znovu s `?offset=<next_offset>`.
+
+**Query:** `offset` (int, default 0)
 
 **Response 200**
 
 ```json
-{ "status": "done", "captures_processed": 15, "links_created": 22, "failed": 0,
-  "message": "Zpracováno 15 záznamů, vytvořeno 22 vazeb, chyby: 0" }
+{ "status": "partial", "captures_processed": 12, "captures_total": 40,
+  "next_offset": 12, "links_created": 22, "failed": 0,
+  "message": "Zpracováno 12 z 40 záznamů, vytvořeno 22 vazeb, chyby: 0. Pokračuj s offset=12." }
+```
+
+Dokončení celého přepočtu:
+
+```bash
+OFFSET=0
+while [ "$OFFSET" != "null" ]; do
+  OFFSET=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+    "$BASE_URL/relink?offset=$OFFSET" | jq .next_offset)
+done
 ```
 
 ---
