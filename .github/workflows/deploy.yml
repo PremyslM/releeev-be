@@ -1,7 +1,8 @@
 name: CI & Deploy
 
-# Tests run on every push and PR. Deploys happen only on pushes to the two
-# long-lived branches, and only after tests pass:
+# Tests run on every push and PR. PRs from this repo also run the Vercel build
+# (without deploying). Deploys happen only on pushes to the two long-lived
+# branches, and only after tests pass:
 #   • development → Vercel Preview (a throwaway preview URL)
 #   • main        → Vercel Production (releeev-be.vercel.app)
 on:
@@ -34,7 +35,8 @@ jobs:
 
   deploy:
     needs: test
-    if: github.event_name == 'push'
+    # PRs build only, so a broken build shows before merge. Forks have no secrets.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +47,10 @@ jobs:
       # the runner, so `vercel build` fails with "uv is required" without this.
       - name: Install uv
         uses: astral-sh/setup-uv@v6
+      # `vercel build` only uses interpreters uv already has; if the version in
+      # .python-version is missing it is ignored and another one is picked.
+      - name: Install the pinned Python
+        run: uv python install
       - name: Install Vercel CLI
         run: npm install -g vercel@latest
       - name: Pick target environment
@@ -68,6 +74,7 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
       - name: Deploy to Vercel
+        if: github.event_name == 'push'
         run: vercel deploy --prebuilt ${{ steps.target.outputs.prod_flag }} --token=${{ secrets.VERCEL_TOKEN }}
         env:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
