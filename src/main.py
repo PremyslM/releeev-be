@@ -13,10 +13,11 @@ import base64
 import hashlib
 import logging
 import time
+import weakref
 from collections import Counter, defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, wraps
 
 import anthropic
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
@@ -230,10 +231,63 @@ async def _persist_capture(capture: CaptureNode, user_id: str) -> None:
         await session.run(Q.SET_NEEDS_EMBEDDING, id=capture.id, flag=zero)
 
 
+# ── Ingest: one request at a time per identical content ───────────────────────
+# Model calls run off the event loop, so a client retry can arrive while the first
+# attempt is still extracting — and would pass the dedup check and store a second
+# copy. Identical content from one user therefore queues; everything else runs
+# concurrently. Per process only: it can't serialise across serverless instances.
+
+_ingest_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _one_at_a_time(content_hash):
+    def decorate(endpoint):
+        @wraps(endpoint)  # FastAPI reads the wrapped endpoint's signature
+        async def wrapper(req, background, user_id):
+            key = f"{user_id}:{content_hash(req)}"
+            lock = _ingest_locks.get(key)
+            if lock is None:
+                lock = _ingest_locks[key] = asyncio.Lock()
+            async with lock:
+                return await endpoint(req=req, background=background, user_id=user_id)
+        return wrapper
+    return decorate
+
+
+def _capture_hash(req: AnalyzeCaptureRequest) -> str:
+    # The OCR path carries the device-computed hash of the same base64 image, so a
+    # screenshot dedups identically whichever way it was sent.
+    if req.image_base64:
+        return hashlib.sha256(req.image_base64.encode()).hexdigest()
+    return req.image_hash or hashlib.sha256(
+        ("ocr:" + (req.ocr_text or "")).encode()).hexdigest()
+
+
+def _canonical_url(raw: str) -> str:
+    url = raw.strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return _strip_tracking(url)  # same product regardless of ad params
+
+
+def _url_hash(req: AnalyzeUrlRequest) -> str:
+    return hashlib.sha256(("url:" + _canonical_url(req.url)).encode()).hexdigest()
+
+
+def _note_hash(req: AnalyzeNoteRequest) -> str:
+    # Normalised, so re-sending the same thought is a no-op.
+    norm = _re.sub(r"\s+", " ", req.text.strip()).lower()
+    return hashlib.sha256(("note:" + norm).encode()).hexdigest()
+
+
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
 @app.post("/auth/register", response_model=AuthResponse, summary="Create an account")
 async def register(req: RegisterRequest) -> AuthResponse:
+    # Every account can spend the server's Claude/Voyage credits, so sign-up is
+    # closed unless ALLOW_REGISTRATION=true.
+    if not settings.allow_registration:
+        raise HTTPException(status_code=403, detail="Registrace je vypnutá.")
     email = req.email.strip().lower()
     if "@" not in email or "." not in email:
         raise HTTPException(status_code=400, detail="Neplatný e-mail.")
@@ -292,20 +346,6 @@ async def restore_account(
         await session.run(Q.CREATE_USER, id=user_id, email=email,
                           password_hash=hash_password(req.password))
     return AuthResponse(token=create_token(user_id), user_id=user_id, email=email)
-
-
-@app.post("/auth/claim-orphans",
-          summary="One-time migration: assign all pre-auth captures to the current user")
-async def claim_orphans(user_id: str = Depends(get_current_user)):
-    """
-    Captures created before multi-user existed have no `user_id`. This assigns
-    every such orphan to the authenticated caller. Run once, from the account
-    that should own the existing data.
-    """
-    async with get_session() as session:
-        rec = await (await session.run(Q.CLAIM_ORPHAN_CAPTURES, user_id=user_id)).single()
-    claimed = rec["n"] if rec else 0
-    return {"claimed": claimed, "user_id": user_id}
 
 
 # ── Bug reporting → GitHub Issues ─────────────────────────────────────────────
@@ -413,6 +453,7 @@ async def bug_image(img_id: str) -> Response:
     response_model=AnalyzeCaptureResponse,
     summary="Upload image, extract attributes, find links",
 )
+@_one_at_a_time(_capture_hash)
 async def analyze_capture(
     req: AnalyzeCaptureRequest,
     background: BackgroundTasks,
@@ -434,13 +475,7 @@ async def analyze_capture(
     use_ocr = not req.image_base64 and bool((req.ocr_text or "").strip())
 
     # ── Deduplication — check if this exact image was already uploaded ────────
-    # The OCR path carries the device-computed hash of the same base64 image, so a
-    # screenshot dedups identically whichever way it was sent.
-    if req.image_base64:
-        image_hash = hashlib.sha256(req.image_base64.encode()).hexdigest()
-    else:
-        image_hash = req.image_hash or hashlib.sha256(
-            ("ocr:" + (req.ocr_text or "")).encode()).hexdigest()
+    image_hash = _capture_hash(req)
     async with get_session() as session:
         dup_result = await session.run(Q.GET_CAPTURE_BY_HASH, image_hash=image_hash, uid=user_id)
         dup_record = await dup_result.single()
@@ -467,11 +502,13 @@ async def analyze_capture(
     # ── Extract ───────────────────────────────────────────────────────────────
     try:
         if use_ocr:
-            attributes: ExtractedAttributes = extractAttributesFromScreenshotText(
-                req.ocr_text or "", lang=req.lang
+            attributes: ExtractedAttributes = await asyncio.to_thread(
+                extractAttributesFromScreenshotText, req.ocr_text or "", lang=req.lang
             )
         else:
-            attributes = extractAttributes(req.image_base64, req.image_mime, lang=req.lang)
+            attributes = await asyncio.to_thread(
+                extractAttributes, req.image_base64, req.image_mime, lang=req.lang
+            )
     except anthropic.AuthenticationError as exc:
         raise HTTPException(status_code=401, detail="Invalid Anthropic API key") from exc
     except anthropic.RateLimitError as exc:
@@ -481,7 +518,7 @@ async def analyze_capture(
 
     # ── Embed ─────────────────────────────────────────────────────────────────
     embed_text = f"{attributes.title} {attributes.summary} {' '.join(attributes.topics)}"
-    embedding = getEmbedding(embed_text)
+    embedding = await asyncio.to_thread(getEmbedding, embed_text)
 
     # ── Build Capture node ────────────────────────────────────────────────────
     capture = CaptureNode(
@@ -774,6 +811,7 @@ async def _fetch_page(url: str) -> tuple[dict, str]:
 
 @app.post("/analyze-url", response_model=AnalyzeCaptureResponse,
           summary="Save a web link: fetch, extract, embed, link")
+@_one_at_a_time(_url_hash)
 async def analyze_url(
     req: AnalyzeUrlRequest,
     background: BackgroundTasks,
@@ -787,15 +825,12 @@ async def analyze_url(
     URL is stored for one-tap reopening.
     """
     t0 = time.perf_counter()
-    url = req.url.strip()
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
-    url = _strip_tracking(url)  # canonical: same product regardless of ad params
+    url = _canonical_url(req.url)
     m = _re.search(r"https?://(?:www\.)?([^/]+)", url)
     domain = (m.group(1) if m else "").lower()
 
     # ── Dedup: same URL already saved? ────────────────────────────────────────
-    url_hash = hashlib.sha256(("url:" + url).encode()).hexdigest()
+    url_hash = _url_hash(req)
     async with get_session() as session:
         dup = await (await session.run(Q.GET_CAPTURE_BY_HASH, image_hash=url_hash, uid=user_id)).single()
         if dup is not None:
@@ -838,12 +873,14 @@ async def analyze_url(
 
     # ── Extract attributes via Claude (text), then run the standard pipeline ──
     try:
-        attributes = extractAttributesFromText(text, url, signals, lang=req.lang)
+        attributes = await asyncio.to_thread(
+            extractAttributesFromText, text, url, signals, lang=req.lang
+        )
     except anthropic.APIError as exc:
         raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
 
     embed_text = f"{attributes.title} {attributes.summary} {' '.join(attributes.topics)}"
-    embedding = getEmbedding(embed_text)
+    embedding = await asyncio.to_thread(getEmbedding, embed_text)
 
     capture = CaptureNode(image_hash=url_hash, attributes=attributes, embedding=embedding)
     try:
@@ -944,6 +981,7 @@ async def _attach_context(capture_id: str, kind: str, title: str, summary: str,
 
 @app.post("/analyze-note", response_model=AnalyzeCaptureResponse,
           summary="Save a typed/dictated note: extract, embed, link")
+@_one_at_a_time(_note_hash)
 async def analyze_note(
     req: AnalyzeNoteRequest,
     background: BackgroundTasks,
@@ -956,9 +994,8 @@ async def analyze_note(
     if not note:
         raise HTTPException(status_code=400, detail="Prázdná poznámka.")
 
-    # Dedup identical notes (normalised) so re-sending the same thought is a no-op.
-    norm = _re.sub(r"\s+", " ", note).lower()
-    note_hash = hashlib.sha256(("note:" + norm).encode()).hexdigest()
+    # Dedup identical notes.
+    note_hash = _note_hash(req)
     async with get_session() as session:
         dup = await (await session.run(Q.GET_CAPTURE_BY_HASH, image_hash=note_hash, uid=user_id)).single()
         if dup is not None:
@@ -971,12 +1008,12 @@ async def analyze_note(
             )
 
     try:
-        attributes = extractAttributesFromNote(note, lang=req.lang)
+        attributes = await asyncio.to_thread(extractAttributesFromNote, note, lang=req.lang)
     except anthropic.APIError as exc:
         raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
 
     embed_text = f"{attributes.title} {attributes.summary} {' '.join(attributes.topics)}"
-    embedding = getEmbedding(embed_text)
+    embedding = await asyncio.to_thread(getEmbedding, embed_text)
 
     capture = CaptureNode(image_hash=note_hash, attributes=attributes, embedding=embedding)
     try:
@@ -1206,7 +1243,8 @@ async def update_capture(
     summary = old_summary if req.summary is None else req.summary.strip()
     async with get_session() as session:
         if title != old_title or summary != old_summary:
-            embedding = getEmbedding(f"{title} {summary} {' '.join(topics)}")
+            embedding = await asyncio.to_thread(
+                getEmbedding, f"{title} {summary} {' '.join(topics)}")
             await session.run(Q.UPDATE_CAPTURE_TEXT, id=capture_id, uid=user_id,
                               title=title, summary=summary, embedding=embedding)
         if req.note is not None:
@@ -1242,7 +1280,9 @@ async def reanalyze_capture(
     if req.image_base64:
         # Photo: re-run vision extraction on the image the device sent back.
         try:
-            attrs = extractAttributes(req.image_base64, req.image_mime, lang=req.lang)
+            attrs = await asyncio.to_thread(
+                extractAttributes, req.image_base64, req.image_mime, lang=req.lang
+            )
         except anthropic.APIError as exc:
             raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
     elif url:
@@ -1258,12 +1298,14 @@ async def reanalyze_capture(
                 raise HTTPException(status_code=400, detail="Stránku se nepodařilo načíst.")
             signals, text = {"url path": slug, "site": ""}, slug
         try:
-            attrs = extractAttributesFromText(text, url, signals, lang=req.lang)
+            attrs = await asyncio.to_thread(
+                extractAttributesFromText, text, url, signals, lang=req.lang
+            )
         except anthropic.APIError as exc:
             raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
     elif raw_text:
         try:
-            attrs = extractAttributesFromNote(raw_text, lang=req.lang)
+            attrs = await asyncio.to_thread(extractAttributesFromNote, raw_text, lang=req.lang)
         except anthropic.APIError as exc:
             raise HTTPException(status_code=502, detail=f"Claude API error: {exc}") from exc
     else:
@@ -1272,7 +1314,9 @@ async def reanalyze_capture(
             detail="Tento záznam nelze znovu analyzovat (fotku ani zdroj nemáme).",
         )
 
-    embedding = getEmbedding(f"{attrs.title} {attrs.summary} {' '.join(attrs.topics)}")
+    embedding = await asyncio.to_thread(
+        getEmbedding, f"{attrs.title} {attrs.summary} {' '.join(attrs.topics)}"
+    )
     async with get_session() as session:
         await session.run(
             Q.UPDATE_CAPTURE_EXTRACTION, id=capture_id, uid=user_id,
@@ -2390,7 +2434,7 @@ async def reembed_all(
 
     # ONE batched Voyage request for all texts
     from src.vision_extractor import getEmbeddingsBatch
-    embeddings = getEmbeddingsBatch([t for _, t in to_embed])
+    embeddings = await asyncio.to_thread(getEmbeddingsBatch, [t for _, t in to_embed])
 
     updated = 0
     failed = 0
