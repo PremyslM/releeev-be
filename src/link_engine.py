@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from dataclasses import dataclass, field
 
 from src import queries as Q
@@ -476,8 +477,11 @@ async def _enrich_links(
     if not links:
         return links
     loop = asyncio.get_running_loop()
+    t0 = time.perf_counter()
     enriched = await loop.run_in_executor(
         None, _enrich_blocking, new_title, new_summary, links)
+    logger.info("link enrichment of %d candidates took %.0fms",
+                len(links), (time.perf_counter() - t0) * 1000)
     if enriched is None:
         if strict:
             raise RuntimeError("link enrichment unavailable")

@@ -118,8 +118,24 @@ SET   c.user_id      = $user_id,
       c.kind         = $kind,
       c.author       = $author,
       c.created_at   = datetime($created_at),
-      c.embedding    = $embedding
-RETURN c
+      c.embedding    = $embedding,
+      c.needs_embedding = $needs_embedding
+// Entities in the same statement: one round trip however many there are.
+FOREACH (name IN $topics |
+    MERGE (t:Topic {name: name})
+    ON CREATE SET t.capture_count = 1
+    ON MATCH  SET t.capture_count = t.capture_count + 1
+    MERGE (c)-[:HAS_TOPIC]->(t))
+FOREACH (name IN $people |
+    MERGE (p:Person {name: name})
+    ON CREATE SET p.capture_count = 1
+    ON MATCH  SET p.capture_count = p.capture_count + 1
+    MERGE (c)-[:MENTIONS]->(p))
+FOREACH (name IN $places |
+    MERGE (pl:Place {name: name})
+    ON CREATE SET pl.capture_count = 1
+    ON MATCH  SET pl.capture_count = pl.capture_count + 1
+    MERGE (c)-[:MENTIONS]->(pl))
 """
 
 SET_CAPTURE_CONTEXT = """
