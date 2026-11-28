@@ -38,7 +38,11 @@ from src.models import (
     AnalyzeUrlRequest,
     AskResponse,
     AskSource,
+    AddLinkRequest,
     AuthResponse,
+    NeighborhoodEdge,
+    NeighborhoodNode,
+    NeighborhoodResponse,
     BackupFile,
     BackupItem,
     ImportRequest,
@@ -1203,7 +1207,8 @@ async def get_capture(
     return CaptureDetailResponse(capture=capture, connections=connections,
                                  subject=subject, location=location,
                                  context=node.get("context", "") or "",
-                                 camera=node.get("camera", "") or "")
+                                 camera=node.get("camera", "") or "",
+                                 note=node.get("note", "") or "")
 
 
 @app.delete("/captures/{capture_id}", summary="Delete a capture")
@@ -1233,12 +1238,22 @@ async def update_capture(
         node = rec["c"]
         topics = [t for t in (rec.get("topics") or []) if t]
 
-    title = req.title.strip() or node.get("title", "")
-    summary = req.summary.strip()
-    embedding = await asyncio.to_thread(getEmbedding, f"{title} {summary} {' '.join(topics)}")
+    old_title, old_summary = node.get("title", "") or "", node.get("summary", "") or ""
+    title = old_title if req.title is None else (req.title.strip() or old_title)
+    summary = old_summary if req.summary is None else req.summary.strip()
     async with get_session() as session:
-        await session.run(Q.UPDATE_CAPTURE_TEXT, id=capture_id, uid=user_id,
-                          title=title, summary=summary, embedding=embedding)
+        if title != old_title or summary != old_summary:
+            embedding = await asyncio.to_thread(
+                getEmbedding, f"{title} {summary} {' '.join(topics)}")
+            await session.run(Q.UPDATE_CAPTURE_TEXT, id=capture_id, uid=user_id,
+                              title=title, summary=summary, embedding=embedding)
+        if req.note is not None:
+            await session.run(Q.SET_CAPTURE_NOTE, id=capture_id, uid=user_id,
+                              note=req.note.strip()[:4000])
+        if req.url is not None:
+            await session.run(Q.SET_CAPTURE_URL, id=capture_id, url=req.url.strip())
+        if req.clear_location:
+            await session.run(Q.CLEAR_CAPTURE_LOCATION, id=capture_id, uid=user_id)
     return await get_capture(capture_id, user_id)
 
 
@@ -1320,7 +1335,8 @@ async def reanalyze_capture(
         for pl in attrs.places:
             await session.run(Q.UPSERT_PLACE, name=pl, capture_id=capture_id)
         # Topics + embedding changed, so the old links are stale — rebuild them.
-        await session.run("MATCH (c:Capture {id: $id})-[r:LINKED_TO]-() DELETE r", id=capture_id)
+        await session.run("MATCH (c:Capture {id: $id})-[r:LINKED_TO]-() "
+                          "WHERE NOT coalesce(r.manual, false) DELETE r", id=capture_id)
 
     if any(v != 0.0 for v in (embedding or [])[:10]):
         linked = await findSimilarCaptures(capture_id, attrs, embedding)
@@ -1328,6 +1344,68 @@ async def reanalyze_capture(
             await persistLinks(capture_id, linked)
 
     return await get_capture(capture_id, user_id)
+
+
+# ── Connections: manual edits + neighbourhood ─────────────────────────────────
+
+@app.post("/captures/{capture_id}/links", response_model=CaptureDetailResponse,
+          summary="Connect two records by hand")
+async def add_link(
+    capture_id: str, req: AddLinkRequest, user_id: str = Depends(get_current_user),
+) -> CaptureDetailResponse:
+    """A manual link: full strength, marked `manual`, so relinks and re-analysis
+    never remove it. Re-adding a link the user had removed lifts that block."""
+    async with get_session() as session:
+        rec = await (await session.run(Q.ADD_MANUAL_LINK, source_id=capture_id,
+                                       target_id=req.target_id, uid=user_id)).single()
+    if not rec or rec["n"] == 0:
+        raise HTTPException(status_code=404, detail="Záznam nenalezen.")
+    return await get_capture(capture_id, user_id)
+
+
+@app.delete("/captures/{capture_id}/links/{target_id}", summary="Remove a connection")
+async def remove_link(capture_id: str, target_id: str,
+                      user_id: str = Depends(get_current_user)):
+    """Delete the link both ways and remember it (UNLINKED), so the automatic
+    linker never draws it again."""
+    async with get_session() as session:
+        await session.run(Q.REMOVE_LINK, source_id=capture_id, target_id=target_id, uid=user_id)
+    return {"ok": True}
+
+
+@app.get("/captures/{capture_id}/neighborhood", response_model=NeighborhoodResponse,
+         summary="The record's connections two hops out")
+async def neighborhood(
+    capture_id: str,
+    max_direct: int = Query(8, ge=1, le=20),
+    per_node: int = Query(4, ge=0, le=10),
+    user_id: str = Depends(get_current_user),
+) -> NeighborhoodResponse:
+    nodes: dict[str, NeighborhoodNode] = {}
+    edges: list[NeighborhoodEdge] = []
+    async with get_session() as session:
+        result = await session.run(Q.NEIGHBORHOOD, id=capture_id, uid=user_id,
+                                   max_direct=max_direct, per_node=per_node)
+        rows = [r async for r in result]
+    for r in rows:                                   # direct neighbours first
+        nodes[r["id"]] = NeighborhoodNode(id=r["id"], title=r["title"] or "", depth=1)
+        edges.append(NeighborhoodEdge(source=capture_id, target=r["id"],
+                                      strength=float(r["strength"] or 0.5)))
+    for r in rows:                                   # then their neighbours
+        for k in r["kids"] or []:
+            if k["id"] not in nodes:
+                nodes[k["id"]] = NeighborhoodNode(id=k["id"], title=k["title"] or "", depth=2)
+            edges.append(NeighborhoodEdge(source=r["id"], target=k["id"],
+                                          strength=float(k["s"] or 0.5)))
+    # One edge per pair (a cluster reaches the same pair from both ends).
+    seen: set[frozenset[str]] = set()
+    unique = []
+    for e in edges:
+        key = frozenset((e.source, e.target))
+        if key not in seen:
+            seen.add(key)
+            unique.append(e)
+    return NeighborhoodResponse(center=capture_id, nodes=list(nodes.values()), edges=unique)
 
 
 # ── Entity navigation (browsable hubs) ───────────────────────────────────────
@@ -2908,7 +2986,8 @@ async def export_brain(
                 )
             items.append(BackupItem(capture=capture, location=location,
                                     context=node.get("context", "") or "",
-                                    camera=node.get("camera", "") or ""))
+                                    camera=node.get("camera", "") or "",
+                                    note=node.get("note", "") or ""))
     return BackupFile(count=len(items), items=items)
 
 
@@ -2972,6 +3051,8 @@ async def import_brain(
                 await session.run(Q.SET_CAPTURE_CONTEXT, id=cap.id, context=item.context)
             if item.camera:
                 await session.run(Q.SET_CAPTURE_CAMERA, id=cap.id, camera=item.camera[:120])
+            if item.note:
+                await session.run(Q.SET_CAPTURE_NOTE, id=cap.id, uid=user_id, note=item.note)
         fresh.append(cap)
 
     # Records without a vector (exports omit them) → one batched embedding call.

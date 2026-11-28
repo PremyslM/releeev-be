@@ -25,6 +25,7 @@ class LinkType(str, Enum):
     entity_match = "ENTITY_MATCH"
     temporal_proximity = "TEMPORAL_PROXIMITY"
     embedding_similarity = "EMBEDDING_SIMILARITY"
+    manual = "MANUAL"                  # drawn by the user, never recomputed away
 
 
 # ── Extracted attributes ──────────────────────────────────────────────────────
@@ -126,9 +127,36 @@ class AnalyzeNoteRequest(BaseModel):
 
 
 class UpdateCaptureRequest(BaseModel):
-    """Manual edit of a capture's user-facing text."""
+    """Manual edit. Every field is optional: None leaves it untouched (older
+    clients send title + summary only)."""
+    title: str | None = None
+    summary: str | None = None
+    note: str | None = None          # the user's own note on the record
+    url: str | None = None           # a link capture's address ("" removes it)
+    clear_location: bool = False     # forget where it was captured
+
+
+class AddLinkRequest(BaseModel):
+    target_id: str
+
+
+class NeighborhoodNode(BaseModel):
+    id: str
     title: str = ""
-    summary: str = ""
+    depth: int = 1                   # 1 = linked to the record, 2 = linked to a neighbour
+
+
+class NeighborhoodEdge(BaseModel):
+    source: str
+    target: str
+    strength: float = 0.5
+
+
+class NeighborhoodResponse(BaseModel):
+    """A record's connections two hops out — the "All connections" map."""
+    center: str
+    nodes: list[NeighborhoodNode] = Field(default_factory=list)
+    edges: list[NeighborhoodEdge] = Field(default_factory=list)
 
 
 class ReanalyzeRequest(BaseModel):
@@ -191,6 +219,7 @@ class CaptureDetailResponse(BaseModel):
     location: LocationInfo | None = None
     context: str = ""                # personalised insight: how it fits your brain
     camera: str = ""                 # camera that took the photo (EXIF), "" if unknown
+    note: str = ""                   # the user's own note on the record
 
 
 # ── Backup / restore ─────────────────────────────────────────────────────────────
@@ -203,6 +232,7 @@ class BackupItem(BaseModel):
     location: LocationInfo | None = None
     context: str = ""
     camera: str = ""
+    note: str = ""
 
 
 class BackupFile(BaseModel):

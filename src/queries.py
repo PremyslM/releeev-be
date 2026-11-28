@@ -181,6 +181,8 @@ MERGE (c)-[:MENTIONS]->(pl)
 
 CREATE_LINK = """
 MATCH (a:Capture {id: $source_id}), (b:Capture {id: $target_id})
+// A link the user removed by hand stays removed — the engine never redraws it.
+WHERE NOT (a)-[:UNLINKED]-(b)
 MERGE (a)-[r:LINKED_TO {type: $link_type}]->(b)
 SET   r.strength = $strength,
       r.reasons = $reasons,
@@ -334,7 +336,7 @@ SET c.needs_embedding = $flag
 # ── Delete all LINKED_TO relationships (before full relink) ──────────────────
 DELETE_ALL_LINKS = """
 MATCH (a:Capture)-[r:LINKED_TO]->(b:Capture)
-WHERE a.user_id = $uid
+WHERE a.user_id = $uid AND NOT coalesce(r.manual, false)
 DELETE r
 """
 
@@ -680,4 +682,58 @@ HEARTBEAT = """
 MERGE (h:Heartbeat {id: 'keepalive'})
 SET h.at = datetime(), h.beats = coalesce(h.beats, 0) + 1
 RETURN h.beats AS beats
+"""
+
+
+# ── Manual connections ─────────────────────────────────────────────────────────
+
+ADD_MANUAL_LINK = """
+MATCH (a:Capture {id: $source_id}), (b:Capture {id: $target_id})
+WHERE a.user_id = $uid AND b.user_id = $uid AND a <> b
+OPTIONAL MATCH (a)-[u:UNLINKED]-(b)
+DELETE u
+WITH DISTINCT a, b
+MERGE (a)-[r:LINKED_TO {type: 'MANUAL'}]->(b)
+SET r.strength = 1.0, r.manual = true, r.rel_kind = 'related', r.rel_why = '',
+    r.reasons = ['Propojeno ručně'], r.updated_at = datetime()
+RETURN count(r) AS n
+"""
+
+REMOVE_LINK = """
+MATCH (a:Capture {id: $source_id}), (b:Capture {id: $target_id})
+WHERE a.user_id = $uid AND b.user_id = $uid
+OPTIONAL MATCH (a)-[r:LINKED_TO]-(b)
+DELETE r
+WITH DISTINCT a, b
+MERGE (a)-[:UNLINKED]->(b)
+"""
+
+SET_CAPTURE_NOTE = """
+MATCH (c:Capture {id: $id}) WHERE c.user_id = $uid SET c.note = $note
+"""
+
+CLEAR_CAPTURE_LOCATION = """
+MATCH (c:Capture {id: $id}) WHERE c.user_id = $uid
+OPTIONAL MATCH (c)-[r:AT_LOCATION]->()
+DELETE r
+WITH DISTINCT c
+REMOVE c.lat, c.lon, c.place, c.locality
+"""
+
+# Two hops out: the record's strongest neighbours, and each one's strongest
+# other neighbours.
+NEIGHBORHOOD = """
+MATCH (c:Capture {id: $id}) WHERE c.user_id = $uid
+MATCH (c)-[r1:LINKED_TO]-(n:Capture) WHERE n.user_id = $uid AND n <> c
+WITH c, n, max(r1.strength) AS s1
+ORDER BY s1 DESC LIMIT $max_direct
+OPTIONAL MATCH (n)-[r2:LINKED_TO]-(m:Capture)
+WHERE m.user_id = $uid AND m <> c AND m <> n
+WITH c, n, s1, m, max(r2.strength) AS s2
+ORDER BY s2 DESC
+WITH n, s1, [x IN collect(CASE WHEN m IS NULL THEN null
+                                ELSE {id: m.id, title: m.title, s: s2} END)
+             WHERE x IS NOT NULL][..$per_node] AS kids
+RETURN n.id AS id, n.title AS title, s1 AS strength, kids
+ORDER BY s1 DESC
 """
